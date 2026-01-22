@@ -1,0 +1,547 @@
+"""
+Agent ML Intelligent avec Streamlit + LangChain + Gemini + scikit-learn
+Interface web pour analyse automatique des problèmes ML
+"""
+
+import os
+import streamlit as st
+import numpy as np
+import pandas as pd
+from sklearn.cluster import KMeans
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, silhouette_score, classification_report
+from sklearn.preprocessing import StandardScaler
+import plotly.express as px
+import plotly.graph_objects as go
+
+# LangChain imports
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.prompts import PromptTemplate
+from langchain_classic.chains import LLMChain
+from langchain_core.output_parsers import PydanticOutputParser
+from pydantic import BaseModel, Field
+from typing import Literal
+
+
+# ==================== CONFIGURATION STREAMLIT ====================
+
+st.set_page_config(
+    page_title="🤖 Agent ML Intelligent",
+    page_icon="🤖",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# Style CSS personnalisé
+st.markdown("""
+<style>
+    .main-header {
+        font-size: 3rem;
+        font-weight: bold;
+        text-align: center;
+        color: #1f77b4;
+        margin-bottom: 1rem;
+    }
+    .sub-header {
+        font-size: 1.2rem;
+        text-align: center;
+        color: #666;
+        margin-bottom: 2rem;
+    }
+    .stAlert {
+        margin-top: 1rem;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ==================== MODÈLES DE DONNÉES ====================
+
+class ProblemAnalysis(BaseModel):
+    """Structure de la réponse du LLM"""
+    problem_type: Literal["classification", "segmentation"] = Field(
+        description="Type de problème ML détecté"
+    )
+    reasoning: str = Field(
+        description="Explication du raisonnement"
+    )
+    recommended_params: dict = Field(
+        description="Paramètres recommandés pour l'algorithme"
+    )
+    confidence: float = Field(
+        description="Niveau de confiance (0-1)"
+    )
+
+
+# ==================== AGENT ML INTELLIGENT ====================
+
+class IntelligentMLAgent:
+    def __init__(self, api_key):
+        """Initialise l'agent avec Gemini"""
+        self.llm = ChatGoogleGenerativeAI(
+            model="gemini-2.5-flash",
+            google_api_key=api_key,
+            temperature=0.2
+        )
+        self.parser = PydanticOutputParser(pydantic_object=ProblemAnalysis)
+        self.problem_type = None
+        self.model = None
+        self.scaler = StandardScaler()
+        
+    def analyze_with_llm(self, user_description: str, has_labels: bool = False) -> ProblemAnalysis:
+        """Utilise Gemini pour analyser le problème ML"""
+        
+        template = """Tu es un expert en Machine Learning. Analyse le problème suivant et détermine s'il s'agit d'un problème de CLASSIFICATION ou de SEGMENTATION.
+
+Informations:
+- Description du problème: {description}
+- Présence de labels dans les données: {has_labels}
+
+Règles de décision:
+1. CLASSIFICATION (supervisé):
+   - Les données ont des labels/cibles connus
+   - On veut prédire une catégorie pour de nouvelles données
+   - Algorithme à utiliser: K-Nearest Neighbors (KNN)
+
+2. SEGMENTATION (non supervisé):
+   - Pas de labels, ou on veut découvrir des groupes naturels
+   - On veut regrouper des données similaires
+   - Algorithme à utiliser: K-Means
+
+Recommande aussi:
+- Pour KNN: nombre optimal de voisins (n_neighbors: 3-10)
+- Pour K-Means: nombre optimal de clusters (n_clusters: 2-8)
+
+{format_instructions}
+
+Analyse:"""
+
+        prompt = PromptTemplate(
+            template=template,
+            input_variables=["description", "has_labels"],
+            partial_variables={"format_instructions": self.parser.get_format_instructions()}
+        )
+        
+        chain = LLMChain(llm=self.llm, prompt=prompt)
+        result = chain.run(
+            description=user_description,
+            has_labels="Oui" if has_labels else "Non"
+        )
+        
+        try:
+            analysis = self.parser.parse(result)
+        except:
+            if has_labels or "classif" in user_description.lower():
+                analysis = ProblemAnalysis(
+                    problem_type="classification",
+                    reasoning="Décision basée sur les mots-clés et présence de labels",
+                    recommended_params={"n_neighbors": 5},
+                    confidence=0.7
+                )
+            else:
+                analysis = ProblemAnalysis(
+                    problem_type="segmentation",
+                    reasoning="Décision basée sur l'absence de labels",
+                    recommended_params={"n_clusters": 3},
+                    confidence=0.7
+                )
+        
+        self.problem_type = analysis.problem_type
+        return analysis
+    
+    def train_model(self, X, y=None, analysis: ProblemAnalysis = None):
+        """Entraîne le modèle approprié"""
+        X_scaled = self.scaler.fit_transform(X)
+        
+        if self.problem_type == "classification":
+            return self._train_classification(X_scaled, y, analysis.recommended_params)
+        else:
+            return self._train_segmentation(X_scaled, analysis.recommended_params)
+    
+    def _train_classification(self, X, y, params):
+        """Entraîne un modèle KNN"""
+        if y is None:
+            raise ValueError("Classification nécessite des labels (y)")
+        
+        n_neighbors = params.get("n_neighbors", 5)
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.2, random_state=42, stratify=y
+        )
+        
+        self.model = KNeighborsClassifier(n_neighbors=n_neighbors)
+        self.model.fit(X_train, y_train)
+        
+        y_pred = self.model.predict(X_test)
+        accuracy = accuracy_score(y_test, y_pred)
+        
+        return {
+            "model_type": "KNN",
+            "model": self.model,
+            "accuracy": accuracy,
+            "n_neighbors": n_neighbors,
+            "X_test": X_test,
+            "y_test": y_test,
+            "y_pred": y_pred,
+            "classification_report": classification_report(y_test, y_pred, output_dict=True)
+        }
+    
+    def _train_segmentation(self, X, params):
+        """Entraîne un modèle K-Means"""
+        n_clusters = params.get("n_clusters", 3)
+        
+        self.model = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+        clusters = self.model.fit_predict(X)
+        
+        silhouette = silhouette_score(X, clusters)
+        unique, counts = np.unique(clusters, return_counts=True)
+        cluster_sizes = dict(zip(unique.astype(str), counts.tolist()))
+        
+        return {
+            "model_type": "K-Means",
+            "model": self.model,
+            "clusters": clusters,
+            "silhouette_score": silhouette,
+            "n_clusters": n_clusters,
+            "centers": self.model.cluster_centers_,
+            "cluster_sizes": cluster_sizes
+        }
+    
+    def predict(self, X):
+        """Prédictions sur nouvelles données"""
+        if self.model is None:
+            raise ValueError("Modèle non entraîné")
+        X_scaled = self.scaler.transform(X)
+        return self.model.predict(X_scaled)
+
+
+# ==================== FONCTIONS DE VISUALISATION ====================
+
+def plot_classification_results(results, feature_names=None):
+    """Crée un graphique de confusion matrix"""
+    from sklearn.metrics import confusion_matrix
+    
+    cm = confusion_matrix(results['y_test'], results['y_pred'])
+    
+    fig = go.Figure(data=go.Heatmap(
+        z=cm,
+        text=cm,
+        texttemplate="%{text}",
+        colorscale='Blues'
+    ))
+    
+    fig.update_layout(
+        title="Matrice de Confusion",
+        xaxis_title="Prédictions",
+        yaxis_title="Valeurs Réelles",
+        height=400
+    )
+    
+    return fig
+
+
+def plot_clusters(X, clusters, centers):
+    """Visualise les clusters (2D ou 3D)"""
+    df = pd.DataFrame(X[:, :2], columns=['Feature 1', 'Feature 2'])
+    df['Cluster'] = clusters.astype(str)
+    
+    fig = px.scatter(
+        df, x='Feature 1', y='Feature 2', 
+        color='Cluster',
+        title="Visualisation des Clusters",
+        color_discrete_sequence=px.colors.qualitative.Set1
+    )
+    
+    # Ajouter les centres
+    centers_df = pd.DataFrame(centers[:, :2], columns=['Feature 1', 'Feature 2'])
+    fig.add_trace(go.Scatter(
+        x=centers_df['Feature 1'],
+        y=centers_df['Feature 2'],
+        mode='markers',
+        marker=dict(size=15, symbol='x', color='black', line=dict(width=2)),
+        name='Centres'
+    ))
+    
+    fig.update_layout(height=500)
+    return fig
+
+
+# ==================== INTERFACE STREAMLIT ====================
+
+def main():
+    # En-tête
+    st.markdown('<h1 class="main-header">🤖 Agent ML Intelligent</h1>', unsafe_allow_html=True)
+    st.markdown('<p class="sub-header">LangChain + Gemini + scikit-learn | Classification & Segmentation automatique</p>', unsafe_allow_html=True)
+    
+    # Sidebar - Configuration
+    with st.sidebar:
+        st.header("⚙️ Configuration")
+        
+        # Clé API
+        api_key = st.text_input(
+            "🔑 Clé API Gemini",
+            type="password",
+            value=os.getenv("GOOGLE_API_KEY", ""),
+            help="Obtenez votre clé gratuite sur https://makersuite.google.com/app/apikey"
+        )
+        
+        if not api_key:
+            st.warning("⚠️ Veuillez entrer votre clé API Gemini")
+            st.info("👉 Créez une clé gratuite sur [Google AI Studio](https://makersuite.google.com/app/apikey)")
+            st.stop()
+        
+        st.divider()
+        
+        # Options
+        st.subheader("📊 Options")
+        use_example = st.checkbox("Utiliser des données d'exemple", value=True)
+        
+    # Onglets principaux
+    tab1, tab2, tab3 = st.tabs(["📁 Charger Données", "🔍 Analyse & Entraînement", "🔮 Prédictions"])
+    
+    # ===== TAB 1: CHARGER DONNÉES =====
+    with tab1:
+        st.header("📁 Chargement des Données")
+        
+        col1, col2 = st.columns([1, 1])
+        
+        with col1:
+            if use_example:
+                st.subheader("🎯 Données d'Exemple")
+                example_type = st.selectbox(
+                    "Choisir un exemple",
+                    ["Iris (Classification)", "Clients (Segmentation)"]
+                )
+                
+                if example_type == "Iris (Classification)":
+                    from sklearn.datasets import load_iris
+                    iris = load_iris()
+                    df = pd.DataFrame(iris.data, columns=iris.feature_names)
+                    df['target'] = iris.target
+                    st.session_state['data'] = df
+                    st.session_state['has_labels'] = True
+                    st.session_state['target_col'] = 'target'
+                    st.success("✅ Dataset Iris chargé (150 fleurs, 3 espèces)")
+                else:
+                    from sklearn.datasets import make_blobs
+                    X, _ = make_blobs(n_samples=300, centers=4, n_features=5, random_state=42)
+                    df = pd.DataFrame(X, columns=[f'Feature_{i+1}' for i in range(5)])
+                    st.session_state['data'] = df
+                    st.session_state['has_labels'] = False
+                    st.session_state['target_col'] = None
+                    st.success("✅ Données clients générées (300 clients, 5 features)")
+            else:
+                st.subheader("📤 Uploadez vos Données")
+                uploaded_file = st.file_uploader(
+                    "Choisir un fichier CSV",
+                    type=['csv'],
+                    help="Uploadez votre fichier CSV avec vos données"
+                )
+                
+                if uploaded_file:
+                    df = pd.read_csv(uploaded_file)
+                    st.session_state['data'] = df
+                    st.success(f"✅ Fichier chargé: {uploaded_file.name}")
+                    
+                    # Sélection de la colonne cible
+                    has_target = st.checkbox("Mes données ont une colonne cible (pour classification)")
+                    if has_target:
+                        target_col = st.selectbox("Sélectionner la colonne cible", df.columns)
+                        st.session_state['target_col'] = target_col
+                        st.session_state['has_labels'] = True
+                    else:
+                        st.session_state['has_labels'] = False
+                        st.session_state['target_col'] = None
+        
+        with col2:
+            if 'data' in st.session_state:
+                st.subheader("👀 Aperçu des Données")
+                st.dataframe(st.session_state['data'].head(10), width='stretch')
+                
+                st.subheader("📊 Statistiques")
+                col_a, col_b, col_c = st.columns(3)
+                with col_a:
+                    st.metric("Lignes", st.session_state['data'].shape[0])
+                with col_b:
+                    st.metric("Colonnes", st.session_state['data'].shape[1])
+                with col_c:
+                    st.metric("Labels", "Oui" if st.session_state.get('has_labels') else "Non")
+    
+    # ===== TAB 2: ANALYSE & ENTRAÎNEMENT =====
+    with tab2:
+        st.header("🔍 Analyse & Entraînement du Modèle")
+        
+        if 'data' not in st.session_state:
+            st.warning("⚠️ Veuillez d'abord charger des données dans l'onglet 'Charger Données'")
+            st.stop()
+        
+        # Description du problème
+        st.subheader("📝 Description de votre Problème")
+        user_description = st.text_area(
+            "Décrivez votre problème en langage naturel",
+            height=150,
+            placeholder="Exemple: Je veux prédire si un client va acheter mon produit basé sur son âge, revenu et historique d'achats...",
+            help="Soyez aussi précis que possible pour que l'IA comprenne bien votre besoin"
+        )
+        
+        if st.button("🚀 Analyser et Entraîner le Modèle", type="primary"):
+            if not user_description:
+                st.error("❌ Veuillez décrire votre problème")
+                st.stop()
+            
+            with st.spinner("🤖 Analyse en cours avec Gemini..."):
+                try:
+                    # Initialiser l'agent
+                    agent = IntelligentMLAgent(api_key=api_key)
+                    
+                    # Préparer les données
+                    df = st.session_state['data']
+                    
+                    if st.session_state.get('has_labels') and st.session_state.get('target_col'):
+                        X = df.drop(columns=[st.session_state['target_col']]).values
+                        y = df[st.session_state['target_col']].values
+                    else:
+                        X = df.values
+                        y = None
+                    
+                    # Analyse avec LLM
+                    analysis = agent.analyze_with_llm(
+                        user_description, 
+                        has_labels=st.session_state.get('has_labels', False)
+                    )
+                    
+                    # Afficher l'analyse
+                    st.success("✅ Analyse terminée!")
+                    
+                    col1, col2 = st.columns([2, 1])
+                    
+                    with col1:
+                        st.subheader("🤖 Résultat de l'Analyse IA")
+                        st.info(f"**Type détecté:** {analysis.problem_type.upper()}")
+                        st.write(f"**Raisonnement:** {analysis.reasoning}")
+                        st.write(f"**Confiance:** {analysis.confidence:.0%}")
+                    
+                    with col2:
+                        st.subheader("⚙️ Paramètres")
+                        st.json(analysis.recommended_params)
+                    
+                    st.divider()
+                    
+                    # Entraînement
+                    with st.spinner(f"🎯 Entraînement du modèle {analysis.problem_type}..."):
+                        results = agent.train_model(X, y, analysis)
+                        st.session_state['agent'] = agent
+                        st.session_state['results'] = results
+                        st.session_state['analysis'] = analysis
+                    
+                    # Affichage des résultats
+                    st.success("✅ Modèle entraîné avec succès!")
+                    
+                    if results['model_type'] == 'KNN':
+                        # Classification
+                        col1, col2, col3 = st.columns(3)
+                        with col1:
+                            st.metric("🎯 Précision", f"{results['accuracy']:.2%}")
+                        with col2:
+                            st.metric("👥 K Voisins", results['n_neighbors'])
+                        with col3:
+                            st.metric("📊 Taille Test", len(results['X_test']))
+                        
+                        st.subheader("📊 Matrice de Confusion")
+                        fig = plot_classification_results(results)
+                        st.plotly_chart(fig, use_container_width=True)
+                        
+                        st.subheader("📋 Rapport de Classification Détaillé")
+                        report_df = pd.DataFrame(results['classification_report']).transpose()
+                        st.dataframe(report_df.style.highlight_max(axis=0), width='stretch')
+                        
+                    else:
+                        # Segmentation
+                        col1, col2, col3 = st.columns(3)
+                        with col1:
+                            st.metric("📊 Score Silhouette", f"{results['silhouette_score']:.3f}")
+                        with col2:
+                            st.metric("🎯 Clusters", results['n_clusters'])
+                        with col3:
+                            st.metric("📈 Échantillons", len(results['clusters']))
+                        
+                        st.subheader("📊 Visualisation des Clusters")
+                        fig = plot_clusters(X, results['clusters'], results['centers'])
+                        st.plotly_chart(fig, use_container_width=True)
+                        
+                        st.subheader("📋 Distribution des Clusters")
+                        cluster_df = pd.DataFrame.from_dict(
+                            results['cluster_sizes'], 
+                            orient='index', 
+                            columns=['Nombre d\'éléments']
+                        )
+                        cluster_df.index.name = 'Cluster'
+                        st.dataframe(cluster_df, use_container_width=True)
+                        
+                        fig_dist = px.bar(
+                            cluster_df.reset_index(), 
+                            x='Cluster', 
+                            y='Nombre d\'éléments',
+                            title="Répartition par Cluster"
+                        )
+                        st.plotly_chart(fig_dist, use_container_width=True)
+                
+                except Exception as e:
+                    st.error(f"❌ Erreur: {str(e)}")
+                    st.info("Vérifiez votre clé API et votre connexion internet")
+    
+    # ===== TAB 3: PRÉDICTIONS =====
+    with tab3:
+        st.header("🔮 Faire des Prédictions")
+        
+        if 'agent' not in st.session_state or 'results' not in st.session_state:
+            st.warning("⚠️ Veuillez d'abord entraîner un modèle dans l'onglet 'Analyse & Entraînement'")
+            st.stop()
+        
+        agent = st.session_state['agent']
+        results = st.session_state['results']
+        
+        st.info(f"**Modèle actif:** {results['model_type']} - {agent.problem_type.upper()}")
+        
+        # Prédictions sur nouvelles données
+        st.subheader("📝 Entrez de Nouvelles Données")
+        
+        df = st.session_state['data']
+        if st.session_state.get('has_labels') and st.session_state.get('target_col'):
+            feature_cols = [col for col in df.columns if col != st.session_state['target_col']]
+        else:
+            feature_cols = df.columns.tolist()
+        
+        # Formulaire dynamique
+        input_data = {}
+        cols = st.columns(3)
+        for i, col in enumerate(feature_cols):
+            with cols[i % 3]:
+                input_data[col] = st.number_input(
+                    f"{col}",
+                    value=float(df[col].mean()),
+                    format="%.2f"
+                )
+        
+        if st.button("🎯 Prédire", type="primary"):
+            try:
+                X_new = np.array([list(input_data.values())])
+                prediction = agent.predict(X_new)
+                
+                st.success("✅ Prédiction réalisée!")
+                
+                if results['model_type'] == 'KNN':
+                    st.metric("🎯 Classe Prédite", f"Classe {prediction[0]}")
+                else:
+                    st.metric("🎯 Cluster Assigné", f"Cluster {prediction[0]}")
+                
+                # Afficher les données entrées
+                st.subheader("📊 Données Entrées")
+                st.dataframe(pd.DataFrame([input_data]), width='stretch')
+                
+            except Exception as e:
+                st.error(f"❌ Erreur lors de la prédiction: {str(e)}")
+
+
+if __name__ == "__main__":
+    main()
